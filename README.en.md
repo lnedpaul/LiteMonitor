@@ -199,8 +199,8 @@ The script:
 4. For the framework-dependent shape, also produces a ship zip containing only the exe
    (never `settings.json` or other user data).
 
-Default output: `dist\LiteMonitor-single\LiteMonitor.exe` (6,160,154 B / 5.87 MB) and
-`LiteMonitor-net10-win-x64.zip` (2,506,064 B / 2.39 MB).
+Default output: `dist\LiteMonitor-single\LiteMonitor.exe` (6,164,250 B / 5.88 MB) and
+`LiteMonitor-net10-win-x64.zip` (2,524,737 B / 2.41 MB).
 
 **Build toolchain**: a portable .NET 10 SDK `10.0.403` ships with the project in `_sdk10\`
 (git-ignored, so other projects cannot wipe it). The script uses `_sdk10\dotnet\dotnet.exe` by
@@ -212,11 +212,11 @@ If `_sdk10` is removed, re-download the official zip (no system install, no PATH
 
 Build checksums:
 
-- Framework-dependent exe SHA256 `8C8286846E5C4D67A27AC84CA59FE9A2F783CD7C544379594C8E7BDC8B1C045E`
-- Ship zip SHA256 `9E9108B2A39978241D6BC500ED16D635B292CB86D25C341168C1C7366CE874D5`
-- Embedded updater (framework-dependent) SHA256 `3F378C4C36BFB5E05D9C58B887C5236B074734D8EC5091D8EFBDDD191C019F84`
-- Self-contained exe SHA256 `77BB5E7F316DF0F74270EDE34CFDE11A531854666652C8EB399BCE87107AD690` (86,035,119 B / 82.05 MB, republished in the same batch)
-- Embedded updater (self-contained) SHA256 `F9E511AFEAE67838621074906BDDB59B60BFB3806EEC7A7A831AD027D7FD8D7C`
+- Framework-dependent exe SHA256 `42416FD0D164120715C07FCB04A3C22A3D18E3B36248F1A0AF3F373864C3A9E3`
+- Ship zip SHA256 `06E803E9632366F5A1B4D897F020C048B2A0793DCC83FB63132D552A3DC9C59A`
+- Embedded updater (framework-dependent) SHA256 `F91E850C15C42E31D6622E637B30D90CCD13CB53DE159F352322B2CB5C1640A1`
+- Self-contained exe SHA256 `54EB179883FAEE57BCE49740000FFB5F4A15D698192BCCAB270013A475088FF` (86,039,215 B / 82.05 MB, republished in the same batch)
+- Embedded updater (self-contained) SHA256 `1AB2A9E59CED3700E4763CB1524171C187842665D6D0C97222D7F3A92AC683A7`
 
 > The updater is published fresh on every build and its single-file bundle carries a build id, so
 > its hash changes between publishes of identical sources. `resources\LiteMonitor.Updater.exe`
@@ -249,6 +249,16 @@ Build checksums:
 > real task state (disabled, pointing at a different exe, or deleted externally all show as off),
 > rolls the checkbox back with an error message when `schtasks` fails, and recreates a missing task
 > whenever "Apply" is clicked in the settings panel.
+>
+> **Taskbar window self-healing**: the Windows 11 taskbar is drawn by a XAML composition layer, and
+> child windows attached with `SetParent` can occasionally enter a stale state where window flags say
+> visible, hit-testing works and painting works, yet the window is not composited on screen. The
+> taskbar window now compares its own painted pixels with the screen every 1.5 seconds and rebuilds
+> itself after 2 consecutive invisible verdicts (8 s cooldown, at most 3 per 60 s). Normal occlusion
+> by fullscreen apps, Start, notification center, context menus or auto-hidden taskbar is skipped.
+> Also fixed the taskbar window no longer docking/healing when columns are temporarily empty, and the
+> taskbar rectangle cache ignoring handle and target-screen changes.
+> Regression tests: `test/任务栏可见性回归/` (44 assertions).
 >
 > **Edge auto-hide state machine**: the decision logic lives in `src/Core/AutoHideState.cs`
 > (plain C#, unit-testable). It fixes a lost `MouseUp` freezing the drag flag forever, position

@@ -3,6 +3,7 @@ using LiteMonitor.src.SystemServices;
 using LiteMonitor.src.UI;
 using LiteMonitor.src.UI.Helpers;
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Linq;
@@ -73,6 +74,7 @@ namespace LiteMonitor
 
         // ==== 任务栏显示 ====
         private TaskbarForm? _taskbar;
+        private readonly List<DateTime> _taskbarRecoveryTimes = new();
 
         public void ToggleTaskbar(bool show)
         {
@@ -93,6 +95,7 @@ namespace LiteMonitor
                     if (_ui != null)
                     {
                         _taskbar = new TaskbarForm(_cfg, _ui, this);
+                        _taskbar.RecoveryRequested += OnTaskbarRecoveryRequested;
                         _taskbar.Show();
                     }
                 }
@@ -114,6 +117,44 @@ namespace LiteMonitor
                     _taskbar = null;
                 }
             }
+        }
+
+        /// <summary>
+        /// Win11 任务栏 XAML 合成层偶发覆盖子窗口（标志可见、可命中但屏幕不可见）。
+        /// TaskbarForm 通过像素校验识别后请求重建；这里做频率限制并统一走 ToggleTaskbar 重建。
+        /// </summary>
+        private void OnTaskbarRecoveryRequested()
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            try
+            {
+                BeginInvoke(new Action(() =>
+                {
+                    try
+                    {
+                        if (IsDisposed || !IsHandleCreated || !_cfg.ShowTaskbar) return;
+                        if (!CanAttemptTaskbarRecovery()) return;
+                        ToggleTaskbar(false);
+                        ToggleTaskbar(true);
+                    }
+                    catch { }
+                }));
+            }
+            catch { }
+        }
+
+        private bool CanAttemptTaskbarRecovery()
+        {
+            var now = DateTime.UtcNow;
+            _taskbarRecoveryTimes.RemoveAll(t => (now - t).TotalSeconds > 60);
+            if (_taskbarRecoveryTimes.Count >= 3) return false;
+            if (_taskbarRecoveryTimes.Count > 0 &&
+                (now - _taskbarRecoveryTimes[_taskbarRecoveryTimes.Count - 1]).TotalSeconds < 8)
+            {
+                return false;
+            }
+            _taskbarRecoveryTimes.Add(now);
+            return true;
         }
 
         // ========== 构造函数 ==========
@@ -283,7 +324,11 @@ namespace LiteMonitor
                 {
                     if (!t.IsCanceled)
                     {
-                        this.BeginInvoke(new Action(() => _bizHelper?.RestorePos()));
+                        this.BeginInvoke(new Action(() => 
+                        {
+                            _bizHelper?.RestorePos();
+                            try { _taskbar?.NotifyDisplayChanged(); } catch { }
+                        }));
                     }
                 });
             }

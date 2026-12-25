@@ -95,7 +95,12 @@ namespace LiteMonitor.src.UI.Helpers
         private readonly ITaskbarStrategy _strategy;
 
         // ★★★ 性能优化缓存 ★★★
+        // 缓存必须同时绑定句柄、原始矩形、目标屏幕的 Bounds/WorkingArea，
+        // 否则任务栏重建/换屏/DPI 变化后可能复用到旧屏幕的矩形。
+        private IntPtr _lastTaskbarHandle = IntPtr.Zero;
         private Rectangle _lastWindowRect = Rectangle.Empty;
+        private Rectangle _lastScreenBounds = Rectangle.Empty;
+        private Rectangle _lastScreenWorkArea = Rectangle.Empty;
         private Rectangle _cachedResult = Rectangle.Empty;
         private bool _isCacheValid = false;
 
@@ -226,8 +231,25 @@ namespace LiteMonitor.src.UI.Helpers
             if (!GetWindowRect(hTaskbar, out RECT r)) return Rectangle.Empty;
             var rectPhys = Rectangle.FromLTRB(r.left, r.top, r.right, r.bottom);
 
-            // 缓存检查
-            if (_isCacheValid && rectPhys == _lastWindowRect) return _cachedResult;
+            // 先解析目标屏幕，保证缓存键包含屏幕信息
+            Screen? screen = null;
+            if (!string.IsNullOrEmpty(targetDevice))
+                screen = Screen.AllScreens.FirstOrDefault(s => s.DeviceName == targetDevice);
+            if (screen == null)
+                screen = Screen.FromHandle(hTaskbar);
+
+            Rectangle screenBounds = screen?.Bounds ?? Rectangle.Empty;
+            Rectangle workArea = screen?.WorkingArea ?? Rectangle.Empty;
+
+            // 缓存检查（句柄、物理矩形、目标屏幕任一变化都必须重算）
+            if (_isCacheValid &&
+                hTaskbar == _lastTaskbarHandle &&
+                rectPhys == _lastWindowRect &&
+                screenBounds == _lastScreenBounds &&
+                workArea == _lastScreenWorkArea)
+            {
+                return _cachedResult;
+            }
 
             Rectangle finalRect = rectPhys;
 
@@ -236,20 +258,12 @@ namespace LiteMonitor.src.UI.Helpers
             // =========================================================================
             try
             {
-                Screen screen = null;
-                if (!string.IsNullOrEmpty(targetDevice)) 
-                    screen = Screen.AllScreens.FirstOrDefault(s => s.DeviceName == targetDevice);
-                if (screen == null) 
-                    screen = Screen.FromHandle(hTaskbar);
-
                 if (screen != null)
                 {
-                    Rectangle workArea = screen.WorkingArea;
-                    Rectangle screenBounds = screen.Bounds;
                     int reservedBottom = screenBounds.Bottom - workArea.Bottom;
 
                     // 场景 A: 锚定模式
-                    if (reservedBottom > 2) 
+                    if (reservedBottom > 2)
                     {
                         finalRect = new Rectangle(rectPhys.Left, workArea.Bottom, rectPhys.Width, reservedBottom);
                     }
@@ -270,9 +284,9 @@ namespace LiteMonitor.src.UI.Helpers
                                 if (rectPhys.Height > (standardHeight * 0.8))
                                 {
                                     finalRect = new Rectangle(
-                                        rectPhys.Left, 
-                                        rectPhys.Bottom - standardHeight, 
-                                        rectPhys.Width, 
+                                        rectPhys.Left,
+                                        rectPhys.Bottom - standardHeight,
+                                        rectPhys.Width,
                                         standardHeight);
                                 }
                             }
@@ -282,7 +296,10 @@ namespace LiteMonitor.src.UI.Helpers
             }
             catch { }
 
+            _lastTaskbarHandle = hTaskbar;
             _lastWindowRect = rectPhys;
+            _lastScreenBounds = screenBounds;
+            _lastScreenWorkArea = workArea;
             _cachedResult = finalRect;
             _isCacheValid = true;
 

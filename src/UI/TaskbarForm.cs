@@ -25,9 +25,18 @@ namespace LiteMonitor
         private DateTime _lastFindHandleTime = DateTime.MinValue;
         private string _lastLayoutSignature = "";
         private readonly TaskbarTooltipHelper _tooltipHelper;
-        
+
+        // 可见性自愈：识别“窗口标志可见但屏幕上看不见”的陈旧合成状态（Win11 任务栏 XAML 层）
+        private readonly TaskbarVisibilityWatchdog _visibilityWatchdog = new();
+        private DateTime _lastVisibilityCheckUtc = DateTime.MinValue;
+        private DateTime _lastWatchdogLogUtc = DateTime.MinValue;
+        private const int VisibilityCheckIntervalMs = 1500;
+
         // 公开属性
         public string TargetDevice { get; private set; } = "";
+
+        // 判定任务栏窗口确实不可见且需要重建时触发
+        public event Action? RecoveryRequested;
 
         // 判断菜单是否打开
         public bool IsMenuOpen => _currentMenu != null && !_currentMenu.IsDisposed && _currentMenu.Visible;
@@ -188,44 +197,130 @@ namespace LiteMonitor
             // 使用临时变量接收，先判断数据有效性，再赋值给成员变量 _cols
             // 防止在 UI 重建期间(RebuildLayout)获取到空列表导致任务栏闪烁或清空
             var nextCols = _ui.GetTaskbarColumns();
-            if (nextCols == null || nextCols.Count == 0) return;
-            
-            _cols = nextCols; // 确认有效后再更新引用
-
-            _bizHelper.UpdateTaskbarRect(); 
-            
-            // [Fix Part 2] 布局变更检测
-            if (_bizHelper.IsVertical())
+            if (nextCols != null && nextCols.Count > 0)
             {
-                // 垂直模式逻辑简单且无测量开销，直接重算即可
-                _bizHelper.BuildVerticalLayout(_cols);
-                _lastLayoutSignature = "vertical";
+                _cols = nextCols; // 确认有效后再更新引用
+
+                _bizHelper.UpdateTaskbarRect();
+
+                // [Fix Part 2] 布局变更检测
+                if (_bizHelper.IsVertical())
+                {
+                    // 垂直模式逻辑简单且无测量开销，直接重算即可
+                    _bizHelper.BuildVerticalLayout(_cols);
+                    _lastLayoutSignature = "vertical";
+                }
+                else
+                {
+                    // [优化] 智能判断更新条件
+                    // 1. 必须检查：如果列表是新生成的（坐标还没算过，Bounds为空），必须重算！
+                    // 这解决了“主界面显隐导致任务栏消失”的问题
+                    bool isUninitialized = (_cols.Count > 0 && _cols[0].Bounds.IsEmpty);
+
+                    // 2. 常规检查：如果内容长度/结构变了（签名变了），也要重算
+                    string currentSig = _layout.GetLayoutSignature(_cols) + "_" + _bizHelper.Height;
+                    bool isContentChanged = (currentSig != _lastLayoutSignature);
+
+                    if (isUninitialized || isContentChanged)
+                    {
+                        _layout.Build(_cols, _bizHelper.Height);
+                        Width = _layout.PanelWidth;
+                        Height = _bizHelper.Height;
+
+                        _lastLayoutSignature = currentSig;
+                    }
+                }
+
+                _bizHelper.UpdatePlacement(Width);
+
+                _tooltipHelper.UpdateContent();
+
+                Invalidate();
             }
             else
             {
-                // [优化] 智能判断更新条件
-                // 1. 必须检查：如果列表是新生成的（坐标还没算过，Bounds为空），必须重算！
-                // 这解决了“主界面显隐导致任务栏消失”的问题
-                bool isUninitialized = (_cols.Count > 0 && _cols[0].Bounds.IsEmpty);
-
-                // 2. 常规检查：如果内容长度/结构变了（签名变了），也要重算
-                string currentSig = _layout.GetLayoutSignature(_cols) + "_" + _bizHelper.Height;
-                bool isContentChanged = (currentSig != _lastLayoutSignature);
-
-                if (isUninitialized || isContentChanged)
-                {
-                    _layout.Build(_cols, _bizHelper.Height);
-                    Width = _layout.PanelWidth;
-                    Height = _bizHelper.Height;
-                    
-                    _lastLayoutSignature = currentSig;
-                }
+                // 数据暂时为空时仍需保持贴靠，并继续执行可见性守护，
+                // 否则窗口可能停留在旧位置/旧尺寸且不再恢复。
+                _bizHelper.UpdateTaskbarRect();
+                _bizHelper.UpdatePlacement(Width);
             }
-            
-            _bizHelper.UpdatePlacement(Width);
-            
-            _tooltipHelper.UpdateContent();
 
+            RunVisibilityWatchdog();
+        }
+
+        /// <summary>
+        /// 每 1.5 秒校验一次“窗口自绘内容是否真的出现在屏幕上”。
+        /// Win11 任务栏由 XAML 合成层绘制，WS_CHILD 子窗口可能处于
+        /// IsWindowVisible=true、可命中、WM_PAINT 正常但屏幕不可见的陈旧状态；
+        /// 连续两次判定不可见时请求主窗口重建本窗口（新窗口可正常合成）。
+        /// </summary>
+        private void RunVisibilityWatchdog()
+        {
+            var nowUtc = DateTime.UtcNow;
+            if ((nowUtc - _lastVisibilityCheckUtc).TotalMilliseconds < VisibilityCheckIntervalMs) return;
+            _lastVisibilityCheckUtc = nowUtc;
+
+            if (!ShouldPerformVisibilityCheck())
+            {
+                _visibilityWatchdog.Reset();
+                return;
+            }
+
+            if (!TaskbarOnScreenProbe.TryEvaluate(this, _bizHelper.TransparentKey, out var verdict))
+            {
+                _visibilityWatchdog.Reset();
+                return;
+            }
+
+            if (!_visibilityWatchdog.Report(verdict.LooksDisplayed, verdict.HasContent, Environment.TickCount64)) return;
+
+            // 记录诊断日志，便于用户反馈时定位（不包含像素数据）
+            if ((nowUtc - _lastWatchdogLogUtc).TotalSeconds > 30)
+            {
+                _lastWatchdogLogUtc = nowUtc;
+                System.Diagnostics.Debug.WriteLine(
+                    $"[TaskbarWatchdog] window flagged visible but not composited on screen " +
+                    $"(rect={Left},{Top},{Width}x{Height}, ink={verdict.InkPixels}, matched={verdict.MatchedPixels}). Rebuilding...");
+            }
+
+            RecoveryRequested?.Invoke();
+        }
+
+        private bool ShouldPerformVisibilityCheck()
+        {
+            if (!Visible || IsDisposed || !IsHandleCreated) return false;
+            if (Width <= 0 || Height <= 0) return false;
+            if (IsMenuOpen) return false;
+            if (!_bizHelper.IsTaskbarValid()) return false;
+
+            // 任务栏本体必须真的在屏幕内（自动隐藏时 Shell_TrayWnd 会滑出屏幕）
+            IntPtr hTaskbar = _bizHelper.HandleTaskbar;
+            if (hTaskbar == IntPtr.Zero || !GetWindowRect(hTaskbar, out RECT tb)) return false;
+            var taskbarRect = Rectangle.FromLTRB(tb.left, tb.top, tb.right, tb.bottom);
+            Screen? taskbarScreen = Screen.FromRectangle(taskbarRect);
+            if (taskbarScreen == null) return false;
+            if (Rectangle.Intersect(taskbarRect, taskbarScreen.Bounds).Height < 20) return false;
+
+            // 若被任务栏之外的窗口（全屏程序、开始菜单/通知中心、主界面、悬浮提示等）正常遮挡，跳过判定
+            if (!GetWindowRect(Handle, out RECT own)) return false;
+            var center = new Point(own.left + (own.right - own.left) / 2, own.top + (own.bottom - own.top) / 2);
+            if (TaskbarOnScreenProbe.IsCoveredByOtherWindow(this, hTaskbar, center)) return false;
+
+            return true;
+        }
+
+        /// <summary>
+        /// 显示分辨率/DPI/任务栏位置变化后重新查找任务栏句柄并复位布局，供主窗口调用。
+        /// </summary>
+        public void NotifyDisplayChanged()
+        {
+            if (IsDisposed) return;
+            _lastVisibilityCheckUtc = DateTime.MinValue;
+            _visibilityWatchdog.Reset();
+            _bizHelper.FindHandles();
+            _bizHelper.AttachToTaskbar();
+            _lastLayoutSignature = "";
+            _bizHelper.UpdateTaskbarRect();
             Invalidate();
         }
 
